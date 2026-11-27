@@ -41,8 +41,9 @@ struct Cli {
     #[arg(short = 'f', long, value_name = "FORMAT", default_value_t = OutputFormat::Svg)]
     output_format: OutputFormat,
 
-    /// By default, SVG fonts are embedded for maximum portability. The result is that text cannot
-    /// be copied from the SVG, but this should usually not be necessary anyway.
+    /// By default, text is rendered to paths for maximum portability. As a result, the .svg file is
+    /// significantly larger. You can disable it to get smaller .svg files but which likely render
+    /// incorrectly in some program.
     #[arg(short = 'E', long, default_value_t = false)]
     no_svg_embed_font: bool,
 
