@@ -56,7 +56,7 @@ pub struct VisibilityTableInput {
     /// user doesn't do correct RA, so they won't notice) and hence decrypt what they should not
     /// have seen.
     /// The `BTreeSet<PeBpmdProtection>` is the set of protections which already have been present
-    /// on the object. An additional `A` must be appiled hereto.
+    /// on the object. An additional `A` must be applied hereto.
     /// Note: This does *not* look at the directly accessible data of the attacker, but only looks
     /// at the tee-in-protect node which does the encryption. This cannot be deferred to the moment
     /// when the respective data actually moves into the software operator pool, because this would
@@ -75,8 +75,8 @@ pub struct VisibilityTableInput {
     /// (Conceptually a HashSet<PoolOrProtection, HashSet<PeBpmdProtection>> but just one
     /// allocation)
     pub software_operator: VecSet<(PoolOrProtection, PeBpmdProtection)>,
-    /// That PoolId gets all the data, which is part of that TEE or MPC, with an additional A.
-    /// Why an `A`? TEE technologies usually exclude the hardware operator from the threat model, or
+    /// That PoolId gets all the data, which is part of that TEE or MPC, with an additional P.
+    /// Why an `P`? TEE technologies usually exclude the hardware operator from the threat model, or
     /// at least only protect against a small handful of easyish hardware attacks (cold boot). But
     /// anything beyond that is out of scope and has been shown and shown again by researchers that
     /// it can be broken. That is to say, the hardware operator must be trusted or monitored and
@@ -89,9 +89,7 @@ pub struct VisibilityTableInput {
     pub tee_external_root_access: VecMap<PoolId, VecSet<PeBpmdProtection>>,
     /// For generating the network operator visibility row.
     pub network_message_protections: VecMap<SdeId, VecSet<BTreeSet<PeBpmdProtection>>>,
-    // Contains both the `data` nodes and data which moves via message flows.
-    //
-    // TODO this comment is not totally adequate and should move to `tee_vulnerable_rv`.
+    /// Contains both the `data` nodes and data which moves via message flows.
     pub directly_accessible_data:
         VecMap<PoolOrProtection, VecMap<SdeId, VecSet<BTreeSet<PeBpmdProtection>>>>,
 }

@@ -19,7 +19,19 @@ pub fn pebpmd_analysis(graph: &mut Graph) -> Result<VisibilityTableInput, ParseE
     let mut state = State::default();
     let pebpmd_definitions = core::mem::take(&mut graph.pe_bpmd_definitions);
     for pebpmd_definition in &pebpmd_definitions {
-        analyse_single(pebpmd_definition, graph, &mut state)?;
+        match &pebpmd_definition.r#type {
+            PeBpmdType::SecureChannel(secure_channel) => {
+                analyse_secure_channel(secure_channel, graph, &mut state)?;
+            }
+            PeBpmdType::Mpc(Mpc { common }) | PeBpmdType::Tee(Tee { common }) => {
+                analyse_tee_or_mpc(
+                    graph,
+                    &mut state,
+                    pebpmd_definition.r#type.protection(),
+                    common,
+                )?;
+            }
+        }
     }
     graph.pe_bpmd_definitions = pebpmd_definitions;
     apply_colors(graph, &state);
@@ -118,106 +130,6 @@ impl State {
     }
 }
 
-fn analyse_single(
-    pe_bpmd: &PeBpmd,
-    graph: &mut Graph,
-    state: &mut State,
-) -> Result<(), ParseError> {
-    let enforce_reach_end = true;
-    match &pe_bpmd.r#type {
-        PeBpmdType::SecureChannel(secure_channel) => {
-            analyse_secure_channel(secure_channel, graph, state)?;
-        }
-        PeBpmdType::Tee(Tee { common }) => {
-            compute_visibility_tee_or_mpc(graph, state, common, PeBpmdProtection::Tee(common.tc))?;
-            check_that_protection_is_visually_applied_tee_or_mpc(graph, common)?;
-            match &common.pebpmd_type {
-                &PeBpmdSubType::Pool(pool_id) => parse_pebpmd_pool_or_lane(
-                    graph,
-                    state,
-                    common,
-                    enforce_reach_end,
-                    PeBpmdProtection::Tee(common.tc),
-                    pool_id,
-                    None,
-                )?,
-                &PeBpmdSubType::Lane { pool_id, lane_id } => parse_pebpmd_pool_or_lane(
-                    graph,
-                    state,
-                    common,
-                    enforce_reach_end,
-                    PeBpmdProtection::Tee(common.tc),
-                    pool_id,
-                    Some(lane_id),
-                )?,
-                PeBpmdSubType::Tasks(tasks) => {
-                    for (node_id, _) in tasks {
-                        if let NodeType::RealNode {
-                            pe_bpmd_hides_protection_operations,
-                            ..
-                        } = &mut graph.nodes[*node_id].node_type
-                        {
-                            *pe_bpmd_hides_protection_operations = true;
-                        }
-                    }
-                    parse_pebpmd_tasks(
-                        graph,
-                        state,
-                        tasks,
-                        common,
-                        enforce_reach_end,
-                        PeBpmdProtection::Tee(common.tc),
-                    )?
-                }
-            }
-        }
-        PeBpmdType::Mpc(Mpc { common }) => {
-            compute_visibility_tee_or_mpc(graph, state, common, PeBpmdProtection::Mpc(common.tc))?;
-            check_that_protection_is_visually_applied_tee_or_mpc(graph, common)?;
-            match &common.pebpmd_type {
-                &PeBpmdSubType::Pool(pool_id) => parse_pebpmd_pool_or_lane(
-                    graph,
-                    state,
-                    common,
-                    enforce_reach_end,
-                    PeBpmdProtection::Mpc(common.tc),
-                    pool_id,
-                    None,
-                )?,
-                &PeBpmdSubType::Lane { pool_id, lane_id } => parse_pebpmd_pool_or_lane(
-                    graph,
-                    state,
-                    common,
-                    enforce_reach_end,
-                    PeBpmdProtection::Mpc(common.tc),
-                    pool_id,
-                    Some(lane_id),
-                )?,
-                PeBpmdSubType::Tasks(tasks) => {
-                    for (node_id, _) in tasks {
-                        if let NodeType::RealNode {
-                            pe_bpmd_hides_protection_operations,
-                            ..
-                        } = &mut graph.nodes[*node_id].node_type
-                        {
-                            *pe_bpmd_hides_protection_operations = true;
-                        }
-                    }
-                    parse_pebpmd_tasks(
-                        graph,
-                        state,
-                        tasks,
-                        common,
-                        enforce_reach_end,
-                        PeBpmdProtection::Mpc(common.tc),
-                    )?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn analyse_secure_channel(
     secure_channel: &SecureChannel,
     graph: &Graph,
@@ -264,7 +176,7 @@ fn analyse_secure_channel(
     }
 
     match (secure_channel.sender, secure_channel.receiver) {
-        (Some((sender, sender_tc)), Some((receiver, _))) => check_protection_paths(
+        (Some((sender, sender_tc)), Some((receiver, _))) => analyse_protection_paths(
             graph,
             state,
             sender,
@@ -275,7 +187,7 @@ fn analyse_secure_channel(
             filter,
             enforce_reach_end,
         )?,
-        (Some((sender, sender_tc)), None) => check_protection_paths(
+        (Some((sender, sender_tc)), None) => analyse_protection_paths(
             graph,
             state,
             sender,
@@ -286,13 +198,13 @@ fn analyse_secure_channel(
             filter,
             !enforce_reach_end,
         )?,
-        (None, Some((receiver, receiver_tc))) => check_protection_paths(
+        (None, Some((receiver, receiver_tc))) => analyse_protection_paths(
             graph,
             state,
             receiver,
             receiver_tc,
             is_reverse,
-            &[receiver],
+            &[],
             protection,
             filter,
             !enforce_reach_end,
@@ -435,6 +347,8 @@ fn compute_accessible_data(graph: &Graph, analysis_state: &mut State) -> Result<
                 }
             });
 
+        // Create nesting of `software_operator` relation: If something is within another thing,
+        // then the containing this is by definition the inner thing's software operator.
         pool_protection
             .iter()
             .chain(lane_protection.iter())
@@ -452,18 +366,18 @@ fn compute_accessible_data(graph: &Graph, analysis_state: &mut State) -> Result<
             });
 
         // A secure channel should not be the first protection, or only if the rest is also
-        // secure channels. Because if there are TEE/MPC tasks, then those make the task
+        // secure channels. Because if there are TEE or MPC tasks, then those make the task
         // implicit (the whole encryption/decryption stuff), but semantically the secure channel
         // is outside of them, so it should also end (or start) at another task. But if the
         // secure channel is within the TEE/MPC implicit task, then that's fine, as we then know
-        // that it does not need to have the visible outcoming/incoing data icon.
+        // that it does not need to have the visible outgoing/incoming data icon.
         // TODO the `data` icon exception is probably not present at the moment in
-        // `check_protection_paths`? Maybe that check should move into this function here?
+        // `analyse_protection_paths`? Maybe that check should move into this function here?
         if let Some(first) = task_protections.first()
             && first.is_secure_channel()
             && let Some(non_sc) = task_protections
                 .iter()
-                .find(|arg0| !PeBpmdProtection::is_secure_channel(*arg0))
+                .find(|arg0| !PeBpmdProtection::is_secure_channel(arg0))
         {
             return Err(vec![
                     (
@@ -498,6 +412,8 @@ fn compute_accessible_data(graph: &Graph, analysis_state: &mut State) -> Result<
 
             if is_message_flow || is_cross_lane_flow || lane_protection.is_none() {
                 // The container gets to see what moves in and out of the lane.
+                // TODO is this correct? With tee-pool, we want the hardware operator to still see
+                // the moving data. Doesn't seem to be mapped here.
                 let pool_or_protection = if let Some(pool_protection) = pool_protection {
                     PoolOrProtection::Protection(pool_protection)
                 } else {
@@ -535,7 +451,7 @@ fn compute_accessible_data(graph: &Graph, analysis_state: &mut State) -> Result<
                 while let Some(peek) = task_protections.get(j)
                     && peek.is_secure_channel()
                 {
-                    protections.remove(task_protection);
+                    protections.remove(peek);
                     // We skip this one (the `+1` part is coming at the end).
                     i = j;
                     j += 1;
@@ -592,6 +508,7 @@ fn compute_accessible_data(graph: &Graph, analysis_state: &mut State) -> Result<
         }
     }
 
+    // Assign `tee_vulnerable_rv`:
     for pebpmd in &graph.pe_bpmd_definitions {
         let PeBpmdType::Tee(Tee { common }) = &pebpmd.r#type else {
             continue;
@@ -601,10 +518,16 @@ fn compute_accessible_data(graph: &Graph, analysis_state: &mut State) -> Result<
             common
                 .in_protect
                 .iter()
+                // Only look at unchecked RVs or where the RV comes from the software operator
+                // (TODO actually, shouldn't this also include the hardware operators?), as
+                // other stakeholders cannot "replace" the enclave and thus remove that protection
+                // layer.
                 .filter(|data_flow_annotation| {
                     data_flow_annotation.rv_source.is_none()
                         || data_flow_annotation.rv_source == Some(software_operator)
                 })
+                // Report all the data protections which have the current `pebpmd` as one of their
+                // protections.
                 .flat_map(|data_flow_annotation| {
                     graph.nodes[data_flow_annotation.node]
                         .outgoing
@@ -616,13 +539,15 @@ fn compute_accessible_data(graph: &Graph, analysis_state: &mut State) -> Result<
                                 .get(&outgoing)
                                 .into_iter()
                                 .flat_map(|hm| hm.iter())
-                                .map(|(sde_id, protections)| {
+                                .flat_map(|(sde_id, protections)| {
                                     let mut protections = protections.clone();
-                                    protections.remove(&pebpmd.r#type.protection());
-                                    (*sde_id, protections)
+                                    protections
+                                        .remove(&pebpmd.r#type.protection())
+                                        .then_some((*sde_id, protections))
                                 })
                         })
                 })
+                // Make the data available under the given protections to the software operator.
                 .for_each(|(sde_id, protections)| {
                     analysis_state
                         .result
@@ -693,103 +618,129 @@ fn compute_visibility_tee_or_mpc(
     Ok(())
 }
 
-fn parse_pebpmd_pool_or_lane(
-    graph: &Graph,
-    analysis_state: &mut State,
-    computation: &ComputationCommon,
-    enforce_reach_end: bool,
+fn analyse_tee_or_mpc(
+    graph: &mut Graph,
+    state: &mut State,
     protection: PeBpmdProtection,
-    pool_id: PoolId,
-    lane_id: Option<LaneId>,
+    common: &ComputationCommon,
 ) -> Result<(), ParseError> {
-    let filter = computation_filter(computation);
-    if let Some(lane_id) = lane_id {
-        analysis_state
-            .protection_graph
-            .entry(protection)
-            .or_default()
-            .insert(GraphElement::Lane(pool_id, lane_id));
-    } else {
-        analysis_state
-            .protection_graph
-            .entry(protection)
-            .or_default()
-            .insert(GraphElement::Pool(pool_id));
+    compute_visibility_tee_or_mpc(graph, state, common, protection)?;
+    let filter = |sde_id: &SdeId| {
+        common
+            .data_without_protection
+            .iter()
+            .all(|(without_prot, _)| *sde_id != *without_prot)
     };
-    let mut check_protected = |protect_nodes: &Vec<Protection>,
-                               unprotect_nodes: &Vec<Protection>|
-     -> Result<(), ParseError> {
-        let unprotected_nodes = unprotect_nodes.iter().map(|n| n.node).collect::<Vec<_>>();
+
+    {
+        // TODO is data_without_protection and data_with_protection used correctly, here?
+        let is_reverse = true;
+        for Protection { node, tc, .. } in common.in_protect.iter().chain(common.out_protect.iter())
+        {
+            check_that_protection_is_visually_applied(graph, *node, *tc, !is_reverse, filter)?;
+        }
+
+        for Protection { node, tc, .. } in common
+            .in_unprotect
+            .iter()
+            .chain(common.out_unprotect.iter())
+        {
+            check_that_protection_is_visually_applied(graph, *node, *tc, is_reverse, filter)?;
+        }
+    }
+
+    let enforce_reach_end = true;
+    match &common.pebpmd_type {
+        PeBpmdSubType::Tasks(tasks) => {
+            for (node_id, _) in tasks {
+                if let NodeType::RealNode {
+                    pe_bpmd_hides_protection_operations,
+                    ..
+                } = &mut graph.nodes[*node_id].node_type
+                {
+                    *pe_bpmd_hides_protection_operations = true;
+                }
+            }
+            let end_out = common
+                .out_unprotect
+                .iter()
+                .map(|tee_node| tee_node.node)
+                .collect_vec();
+
+            let end_in = common
+                .in_protect
+                .iter()
+                .map(|tee_node| tee_node.node)
+                .collect_vec();
+
+            for (node_id, node_tc) in tasks.iter().cloned() {
+                state
+                    .protection_graph
+                    .entry(protection)
+                    .or_default()
+                    .insert(GraphElement::Task(node_id));
+
+                for (is_reverse, ends) in [(false, end_out.as_slice()), (true, end_in.as_slice())] {
+                    analyse_protection_paths(
+                        graph,
+                        state,
+                        node_id,
+                        node_tc,
+                        is_reverse,
+                        ends,
+                        protection,
+                        filter,
+                        enforce_reach_end,
+                    )?
+                }
+            }
+            // All done for the `Tasks` case. Rest of the function is for pool or lane case.
+            return Ok(());
+        }
+
+        // Handle them afterward the `match` as this is a little bit clunky otherwise to do handle
+        // them in a unified way.
+        &PeBpmdSubType::Pool(pool_id) => {
+            state
+                .protection_graph
+                .entry(protection)
+                .or_default()
+                .insert(GraphElement::Pool(pool_id));
+        }
+        &PeBpmdSubType::Lane { pool_id, lane_id } => {
+            state
+                .protection_graph
+                .entry(protection)
+                .or_default()
+                .insert(GraphElement::Lane(pool_id, lane_id));
+        }
+    }
+
+    for (protect_nodes, unprotect_nodes) in [
+        (&common.in_protect, &common.in_unprotect),
+        (&common.out_protect, &common.out_unprotect),
+    ] {
+        let unprotected_nodes = unprotect_nodes.iter().map(|n| n.node).collect_vec();
+
         for node in protect_nodes {
-            let is_reverse = true;
-            check_protection_paths(
+            analyse_protection_paths(
                 graph,
-                analysis_state,
+                state,
                 node.node,
                 node.tc,
-                !is_reverse,
+                false,
                 &unprotected_nodes,
                 protection,
-                &filter,
+                filter,
                 enforce_reach_end,
-            )?
-        }
-        Ok(())
-    };
-
-    check_protected(&computation.in_protect, &computation.in_unprotect)?;
-    check_protected(&computation.out_protect, &computation.out_unprotect)?;
-
-    Ok(())
-}
-
-fn parse_pebpmd_tasks(
-    graph: &Graph,
-    analysis_state: &mut State,
-    tasks: &[(NodeId, TokenCoordinate)],
-    computation: &ComputationCommon,
-    enforce_reach_end: bool,
-    protection: PeBpmdProtection,
-) -> Result<(), ParseError> {
-    let filter = computation_filter(computation);
-    let end_out = computation
-        .out_unprotect
-        .iter()
-        .map(|tee_node| tee_node.node)
-        .collect_vec();
-
-    let end_in = computation
-        .in_protect
-        .iter()
-        .map(|tee_node| tee_node.node)
-        .collect_vec();
-
-    for (node_id, node_tc) in tasks.iter().cloned() {
-        analysis_state
-            .protection_graph
-            .entry(protection)
-            .or_default()
-            .insert(GraphElement::Task(node_id));
-
-        for (is_reverse, ends) in [(false, end_out.as_slice()), (true, end_in.as_slice())] {
-            check_protection_paths(
-                graph,
-                analysis_state,
-                node_id,
-                node_tc,
-                is_reverse,
-                ends,
-                protection,
-                &filter,
-                enforce_reach_end,
-            )?
+            )?;
         }
     }
 
     Ok(())
 }
 
-fn protection_channel(
+fn traverse_protection_channel(
     graph: &Graph,
     analysis_state: &mut State,
     edge_id: EdgeId,
@@ -867,7 +818,14 @@ fn protection_channel(
             .cloned()
             .filter(|next_edge_id| *next_edge_id != edge_id)
         {
-            protection_channel(graph, analysis_state, next_edge_id, end, state, is_reverse)?;
+            traverse_protection_channel(
+                graph,
+                analysis_state,
+                next_edge_id,
+                end,
+                state,
+                is_reverse,
+            )?;
         }
     }
     Ok(())
@@ -884,7 +842,7 @@ struct ProtectionPathTraversalState {
 
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
-fn check_protection_paths(
+fn analyse_protection_paths(
     graph: &Graph,
     analysis_state: &mut State,
     node_id: NodeId,
@@ -926,7 +884,14 @@ fn check_protection_paths(
                 cur_sde: sde_id,
             };
 
-            protection_channel(graph, analysis_state, edge_id, ends, &mut state, is_reverse)?;
+            traverse_protection_channel(
+                graph,
+                analysis_state,
+                edge_id,
+                ends,
+                &mut state,
+                is_reverse,
+            )?;
             // If ends is empty, then this means that the user did not specify any unprotect
             // statements. This *very likely* indicates that this is just describing part of the
             // diagram, hence overwrite `enforce_reach_end` in that case.
@@ -957,33 +922,6 @@ fn check_protection_paths(
     Ok(())
 }
 
-// TODO is data_without_protection and data_with_protection used anywhere? Not specifically in this
-// function.
-fn check_that_protection_is_visually_applied_tee_or_mpc(
-    graph: &Graph,
-    computation: &ComputationCommon,
-) -> Result<(), ParseError> {
-    let is_reverse = true;
-    let filter = computation_filter(computation);
-    for Protection { node, tc, .. } in computation
-        .in_protect
-        .iter()
-        .chain(computation.out_protect.iter())
-    {
-        check_that_protection_is_visually_applied(graph, *node, *tc, !is_reverse, &filter)?;
-    }
-
-    for Protection { node, tc, .. } in computation
-        .in_unprotect
-        .iter()
-        .chain(computation.out_unprotect.iter())
-    {
-        check_that_protection_is_visually_applied(graph, *node, *tc, is_reverse, &filter)?;
-    }
-
-    Ok(())
-}
-
 // A node that applies protection to some data-object should have this data object also
 // attached as an incoming data object. I.e. it should visually travel through the node and be
 // transformed from an unprotected icon to a protected icon.
@@ -1002,9 +940,9 @@ fn check_that_protection_is_visually_applied(
         ..
     } if !pe_bpmd_hides_protection_operations),
         "got node: {:?}\n{:?}",
-        &graph.nodes[node_id],
+        graph.nodes[node_id],
         // TODO something is missing here, `all_sdes` is not used for anything?
-        &graph
+        graph
     );
 
     let edges = if is_reverse {
@@ -1151,15 +1089,6 @@ fn create_protection_error_message(
 
 fn contains<T: core::cmp::PartialEq>(haystack: &[(T, TokenCoordinate)], needle: &T) -> bool {
     haystack.iter().any(|(straw, _)| *straw == *needle)
-}
-
-fn computation_filter(computation: &ComputationCommon) -> impl Fn(&SdeId) -> bool + '_ {
-    |sde_id| {
-        computation
-            .data_without_protection
-            .iter()
-            .all(|(without_prot, _)| *sde_id != *without_prot)
-    }
 }
 
 fn apply_colors(graph: &mut Graph, state: &State) {
